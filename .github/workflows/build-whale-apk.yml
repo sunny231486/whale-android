@@ -13,9 +13,14 @@
 # 5. 【一键看屏互动（多模态识屏）】：面板新增「👁️ 看屏」按钮，Shizuku 已授权时毫秒级无弹窗静默截屏，
 #    未开启 Shizuku 时自动回退为系统单次 MediaProjection 截屏，直传 Gemini / OpenAI 视觉接口。
 # 6. 【长期记忆本 + 历史对话面板】：支持手动/AI自动写入长期记忆并持久注入上下文，浮窗内置可滚动历史记录抽屉。
+# 7. 【v10 修复与动画升级】：
+#    - 修复关闭/划掉 App 后再次打开无法恢复通知监听权限的问题（PackageManager 组件重启 + 节流防抖 + 一键强制重连）
+#    - 修复 Android 14 (targetSdk 34) 非 Shizuku 模式下看屏 MediaProjection 缺前台服务与 Callback 崩溃的问题
+#    - 打通自定义动态 GIF / WebP 贴图播放，升级弹簧物理、拖拽歪头惯性、睡眠/充电/低电量/摸头粒子动画
+#    - 修复 Java->JS 特殊字符转义与预设编辑器 HTML 转义隐患
 # ==============================================================================
 
-name: Build DeepSeek Whale Android APK v9
+name: Build DeepSeek Whale Android APK v10
 
 on:
   push:
@@ -94,7 +99,7 @@ jobs:
 
           # 1. Gradle 配置
           with open(os.path.join(base, 'settings.gradle'), 'w', encoding='utf-8') as f:
-              f.write("rootProject.name = 'WhaleCompanionV9'\ninclude ':app'\n")
+              f.write("rootProject.name = 'WhaleCompanionV10'\ninclude ':app'\n")
 
           with open(os.path.join(base, 'build.gradle'), 'w', encoding='utf-8') as f:
               f.write(textwrap.dedent(r"""
@@ -130,8 +135,8 @@ jobs:
                       applicationId "com.takboo.whalecompanion"
                       minSdk 29
                       targetSdk 34
-                      versionCode 9
-                      versionName "9.0.0-daily-polish"
+                      versionCode 10
+                      versionName "10.0.0-notif-anim-fix"
                   }
                   buildTypes {
                       debug {
@@ -379,11 +384,8 @@ jobs:
               import android.app.Notification;
               import android.content.BroadcastReceiver;
               import android.content.ComponentName;
-              import android.content.ClipData;
-              import android.content.ClipboardManager;
               import android.content.Context;
               import android.content.Intent;
-              import android.content.res.Configuration;
               import android.content.IntentFilter;
               import android.content.SharedPreferences;
               import android.media.MediaMetadata;
@@ -398,7 +400,6 @@ jobs:
               import android.service.notification.NotificationListenerService;
               import android.service.notification.StatusBarNotification;
               import java.util.ArrayList;
-              import java.util.Arrays;
               import java.util.List;
 
               public class WhaleNotificationListener extends NotificationListenerService {
@@ -535,6 +536,25 @@ jobs:
                           }
                           unregisterReceiver(mediaBroadcastReceiver);
                       } catch (Exception ignored) {}
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                                  && DeviceContextHelper.isNotificationListenerEnabled(this)) {
+                              requestRebind(new ComponentName(this, WhaleNotificationListener.class));
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      isConnected = false;
+                      instance = null;
+                      try {
+                          if (mediaSessionManager != null) {
+                              mediaSessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener);
+                          }
+                          unregisterReceiver(mediaBroadcastReceiver);
+                      } catch (Exception ignored) {}
+                      super.onDestroy();
                   }
 
                   private void bindMediaControllers(List<MediaController> controllers) {
@@ -723,8 +743,11 @@ jobs:
               import android.location.LocationManager;
               import android.os.BatteryManager;
               import android.os.Build;
+              import android.os.Handler;
+              import android.os.Looper;
               import android.provider.Settings;
               import android.service.notification.NotificationListenerService;
+              import androidx.core.app.NotificationManagerCompat;
               import androidx.core.content.ContextCompat;
               import org.json.JSONObject;
               import java.text.SimpleDateFormat;
@@ -732,10 +755,19 @@ jobs:
               import java.util.Date;
               import java.util.List;
               import java.util.Locale;
+              import java.util.Set;
 
               public class DeviceContextHelper {
+                  private static volatile long lastRebindAttemptMs = 0L;
+                  private static volatile long lastComponentToggleMs = 0L;
 
                   public static boolean isNotificationListenerEnabled(Context ctx) {
+                      try {
+                          Set<String> pkgs = NotificationManagerCompat.getEnabledListenerPackages(ctx);
+                          if (pkgs != null && pkgs.contains(ctx.getPackageName())) {
+                              return true;
+                          }
+                      } catch (Exception ignored) {}
                       try {
                           String flat = Settings.Secure.getString(ctx.getContentResolver(), "enabled_notification_listeners");
                           if (flat == null || flat.isEmpty()) return false;
@@ -746,13 +778,54 @@ jobs:
                   }
 
                   public static void ensureNotificationListenerBound(Context ctx) {
+                      ensureNotificationListenerBound(ctx, false);
+                  }
+
+                  public static void ensureNotificationListenerBound(Context ctx, boolean allowComponentToggle) {
+                      if (ctx == null) return;
+                      if (!isNotificationListenerEnabled(ctx) || WhaleNotificationListener.isConnected) return;
+                      long now = System.currentTimeMillis();
+                      // 避免 3 秒轮询频繁触发重连导致系统来不及绑定
+                      if (!allowComponentToggle && (now - lastRebindAttemptMs < 12000L)) return;
+                      lastRebindAttemptMs = now;
+
+                      final Context appCtx = ctx.getApplicationContext();
+                      final ComponentName cn = new ComponentName(appCtx, WhaleNotificationListener.class);
                       try {
-                          if (isNotificationListenerEnabled(ctx) && !WhaleNotificationListener.isConnected) {
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                  NotificationListenerService.requestRebind(
-                                          new ComponentName(ctx, WhaleNotificationListener.class)
-                                  );
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                              NotificationListenerService.requestRebind(cn);
+                          }
+                      } catch (Exception ignored) {}
+
+                      // 关闭/划掉 App 后 HyperOS/MIUI 常忽略单次 requestRebind，需要通过组件停用再启用强制系统重新绑定
+                      if (allowComponentToggle && (now - lastComponentToggleMs >= 8000L)) {
+                          lastComponentToggleMs = now;
+                          new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                              if (!WhaleNotificationListener.isConnected && isNotificationListenerEnabled(appCtx)) {
+                                  toggleNotificationListenerComponent(appCtx);
                               }
+                          }, 1200L);
+                      }
+                  }
+
+                  public static void toggleNotificationListenerComponent(Context ctx) {
+                      if (ctx == null) return;
+                      try {
+                          Context appCtx = ctx.getApplicationContext();
+                          PackageManager pm = appCtx.getPackageManager();
+                          ComponentName cn = new ComponentName(appCtx, WhaleNotificationListener.class);
+                          pm.setComponentEnabledSetting(
+                                  cn,
+                                  PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                  PackageManager.DONT_KILL_APP
+                          );
+                          pm.setComponentEnabledSetting(
+                                  cn,
+                                  PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                  PackageManager.DONT_KILL_APP
+                          );
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                              NotificationListenerService.requestRebind(cn);
                           }
                       } catch (Exception ignored) {}
                   }
@@ -1087,64 +1160,18 @@ jobs:
                   protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                       super.onActivityResult(requestCode, resultCode, data);
                       if (requestCode == REQ_SHOT && resultCode == RESULT_OK && data != null) {
-                          captureSingleFrame(data);
+                          // Android 14 (API 34) 必须在 mediaProjection 前台服务中调用 getMediaProjection
+                          Intent si = new Intent(this, SystemAudioCaptureService.class);
+                          si.setAction(SystemAudioCaptureService.ACTION_SINGLE_SCREENSHOT);
+                          si.putExtra(SystemAudioCaptureService.EXTRA_RESULT_DATA, data);
+                          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                              startForegroundService(si);
+                          } else {
+                              startService(si);
+                          }
+                          finish();
                       } else {
                           notifyFail("已取消截屏授权");
-                          finish();
-                      }
-                  }
-
-                  private void captureSingleFrame(Intent projectionData) {
-                      try {
-                          MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-                          final MediaProjection mp = mpm.getMediaProjection(RESULT_OK, projectionData);
-                          if (mp == null) {
-                              notifyFail("无法创建 MediaProjection");
-                              finish();
-                              return;
-                          }
-                          DisplayMetrics dm = getResources().getDisplayMetrics();
-                          final int w = dm.widthPixels;
-                          final int h = dm.heightPixels;
-                          final int dpi = dm.densityDpi;
-                          final ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
-                          final VirtualDisplay vd = mp.createVirtualDisplay("WhaleShot", w, h, dpi,
-                                  DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
-
-                          new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                              try {
-                                  Image img = reader.acquireLatestImage();
-                                  if (img != null) {
-                                      Image.Plane[] planes = img.getPlanes();
-                                      ByteBuffer buf = planes[0].getBuffer();
-                                      int pixelStride = planes[0].getPixelStride();
-                                      int rowStride = planes[0].getRowStride();
-                                      int rowPadding = rowStride - pixelStride * w;
-                                      Bitmap bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888);
-                                      bmp.copyPixelsFromBuffer(buf);
-                                      img.close();
-                                      Bitmap cropped = Bitmap.createBitmap(bmp, 0, 0, w, h);
-                                      if (cropped != bmp) bmp.recycle();
-                                      String b64 = ShizukuHelper.encodeBitmapToJpegBase64(cropped, 960, 74);
-                                      if (FloatingOverlayService.instance != null && b64 != null) {
-                                          FloatingOverlayService.instance.deliverScreenShotBase64(b64);
-                                      } else {
-                                          notifyFail("截屏图像编码失败");
-                                      }
-                                  } else {
-                                      notifyFail("未捕获到屏幕画面");
-                                  }
-                              } catch (Throwable e) {
-                                  notifyFail("截屏出错：" + e.getMessage());
-                              } finally {
-                                  try { vd.release(); } catch (Throwable ignored) {}
-                                  try { reader.close(); } catch (Throwable ignored) {}
-                                  try { mp.stop(); } catch (Throwable ignored) {}
-                                  finish();
-                              }
-                          }, 350);
-                      } catch (Throwable e) {
-                          notifyFail("截屏异常：" + e.getMessage());
                           finish();
                       }
                   }
@@ -1169,15 +1196,25 @@ jobs:
               import android.app.Service;
               import android.content.Context;
               import android.content.Intent;
+              import android.content.pm.ServiceInfo;
+              import android.graphics.Bitmap;
+              import android.graphics.PixelFormat;
+              import android.hardware.display.DisplayManager;
+              import android.hardware.display.VirtualDisplay;
               import android.media.AudioAttributes;
               import android.media.AudioFormat;
               import android.media.AudioPlaybackCaptureConfiguration;
               import android.media.AudioRecord;
+              import android.media.Image;
+              import android.media.ImageReader;
               import android.media.projection.MediaProjection;
               import android.media.projection.MediaProjectionManager;
               import android.os.Build;
+              import android.os.Handler;
               import android.os.IBinder;
+              import android.os.Looper;
               import android.util.Base64;
+              import android.util.DisplayMetrics;
               import androidx.core.app.NotificationCompat;
               import java.io.ByteArrayOutputStream;
               import java.nio.ByteBuffer;
@@ -1186,6 +1223,7 @@ jobs:
               public class SystemAudioCaptureService extends Service {
                   public static final String ACTION_START = "ACTION_START_AUDIO_CAPTURE";
                   public static final String ACTION_STOP = "ACTION_STOP_AUDIO_CAPTURE";
+                  public static final String ACTION_SINGLE_SCREENSHOT = "ACTION_SINGLE_SCREENSHOT";
                   public static final String EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA";
                   private static final String CHANNEL_ID = "WhaleAudioCaptureChannel";
 
@@ -1210,6 +1248,26 @@ jobs:
                           stopSelf();
                           return START_NOT_STICKY;
                       }
+                      if (ACTION_SINGLE_SCREENSHOT.equals(action)) {
+                          Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                                  .setContentTitle("大肥鱼正在看屏")
+                                  .setContentText("单次屏幕画面获取中...")
+                                  .setSmallIcon(android.R.drawable.ic_menu_camera)
+                                  .setPriority(NotificationCompat.PRIORITY_LOW)
+                                  .build();
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              startForeground(1002, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                          } else {
+                              startForeground(1002, notification);
+                          }
+                          Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
+                          if (data != null) {
+                              captureSingleFrameInService(data);
+                          } else if (!isCapturing) {
+                              stopSelf();
+                          }
+                          return START_NOT_STICKY;
+                      }
                       if (ACTION_START.equals(action)) {
                           Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                                   .setContentTitle("大肥鱼正在倾听系统声音")
@@ -1217,7 +1275,11 @@ jobs:
                                   .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                                   .setPriority(NotificationCompat.PRIORITY_LOW)
                                   .build();
-                          startForeground(1002, notification);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              startForeground(1002, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                          } else {
+                              startForeground(1002, notification);
+                          }
 
                           Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
                           if (data != null) {
@@ -1225,6 +1287,79 @@ jobs:
                           }
                       }
                       return START_STICKY;
+                  }
+
+                  private void captureSingleFrameInService(Intent projectionData) {
+                      final Handler mainHandler = new Handler(Looper.getMainLooper());
+                      try {
+                          MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                          final MediaProjection mp = mpm != null ? mpm.getMediaProjection(Activity.RESULT_OK, projectionData) : null;
+                          if (mp == null) {
+                              if (FloatingOverlayService.instance != null) {
+                                  FloatingOverlayService.instance.deliverScreenShotError("无法创建 MediaProjection");
+                              }
+                              if (!isCapturing) stopSelf();
+                              return;
+                          }
+                          // Android 14 要求在 createVirtualDisplay 之前先注册 Callback
+                          mp.registerCallback(new MediaProjection.Callback() {
+                              @Override public void onStop() {}
+                          }, mainHandler);
+
+                          DisplayMetrics dm = getResources().getDisplayMetrics();
+                          final int w = dm.widthPixels;
+                          final int h = dm.heightPixels;
+                          final int dpi = dm.densityDpi;
+                          final ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+                          final VirtualDisplay vd = mp.createVirtualDisplay("WhaleShot", w, h, dpi,
+                                  DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, mainHandler);
+
+                          mainHandler.postDelayed(() -> {
+                              try {
+                                  Image img = reader.acquireLatestImage();
+                                  if (img != null) {
+                                      Image.Plane[] planes = img.getPlanes();
+                                      ByteBuffer buf = planes[0].getBuffer();
+                                      int pixelStride = planes[0].getPixelStride();
+                                      int rowStride = planes[0].getRowStride();
+                                      int rowPadding = rowStride - pixelStride * w;
+                                      Bitmap bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888);
+                                      bmp.copyPixelsFromBuffer(buf);
+                                      img.close();
+                                      Bitmap cropped = Bitmap.createBitmap(bmp, 0, 0, w, h);
+                                      if (cropped != bmp) bmp.recycle();
+                                      String b64 = ShizukuHelper.encodeBitmapToJpegBase64(cropped, 960, 74);
+                                      if (FloatingOverlayService.instance != null && b64 != null) {
+                                          FloatingOverlayService.instance.deliverScreenShotBase64(b64);
+                                      } else if (FloatingOverlayService.instance != null) {
+                                          FloatingOverlayService.instance.deliverScreenShotError("截屏图像编码失败");
+                                      }
+                                  } else if (FloatingOverlayService.instance != null) {
+                                      FloatingOverlayService.instance.deliverScreenShotError("未捕获到屏幕画面");
+                                  }
+                              } catch (Throwable e) {
+                                  if (FloatingOverlayService.instance != null) {
+                                      FloatingOverlayService.instance.deliverScreenShotError("截屏出错：" + e.getMessage());
+                                  }
+                              } finally {
+                                  try { vd.release(); } catch (Throwable ignored) {}
+                                  try { reader.close(); } catch (Throwable ignored) {}
+                                  try { mp.stop(); } catch (Throwable ignored) {}
+                                  if (!isCapturing) {
+                                      stopForeground(true);
+                                      stopSelf();
+                                  }
+                              }
+                          }, 380L);
+                      } catch (Throwable e) {
+                          if (FloatingOverlayService.instance != null) {
+                              FloatingOverlayService.instance.deliverScreenShotError("截屏异常：" + e.getMessage());
+                          }
+                          if (!isCapturing) {
+                              stopForeground(true);
+                              stopSelf();
+                          }
+                      }
                   }
 
                   private void startAudioPlaybackCapture(Intent projectionData) {
@@ -1411,6 +1546,7 @@ jobs:
               import android.webkit.WebViewClient;
               import androidx.core.app.NotificationCompat;
               import androidx.webkit.WebViewAssetLoader;
+              import org.json.JSONObject;
               import java.io.File;
               import java.io.FileInputStream;
               import java.util.ArrayList;
@@ -1491,6 +1627,7 @@ jobs:
                                   }
                               }
                               lastObservedBatteryPct = pct;
+                              evalPetJs("window.setPetEnvState && window.setPetEnvState(" + isCharging + ", " + pct + ");");
                           }
                       }
                   };
@@ -1500,7 +1637,7 @@ jobs:
                       super.onCreate();
                       instance = this;
                       createNotificationChannel();
-                      DeviceContextHelper.ensureNotificationListenerBound(this);
+                      DeviceContextHelper.ensureNotificationListenerBound(this, true);
 
                       Intent openAppIntent = new Intent(this, MainActivity.class);
                       PendingIntent pi = PendingIntent.getActivity(this, 0, openAppIntent,
@@ -1597,7 +1734,7 @@ jobs:
                       petWebView.addJavascriptInterface(new SharedOverlayBridge(), "OverlayBridge");
 
                       petWebView.setOnTouchListener(new View.OnTouchListener() {
-                          private float downRawX, downRawY;
+                          private float downRawX, downRawY, lastRawX;
                           private int startWinX, startWinY;
                           private boolean isDragging = false;
 
@@ -1607,6 +1744,7 @@ jobs:
                                   case MotionEvent.ACTION_DOWN:
                                       downRawX = event.getRawX();
                                       downRawY = event.getRawY();
+                                      lastRawX = downRawX;
                                       startWinX = petParams.x;
                                       startWinY = petParams.y;
                                       isDragging = false;
@@ -1615,6 +1753,8 @@ jobs:
                                   case MotionEvent.ACTION_MOVE:
                                       float dx = event.getRawX() - downRawX;
                                       float dy = event.getRawY() - downRawY;
+                                      float stepX = event.getRawX() - lastRawX;
+                                      lastRawX = event.getRawX();
                                       if (!isDragging && Math.hypot(dx, dy) > dp(6)) {
                                           isDragging = true;
                                       }
@@ -1622,6 +1762,8 @@ jobs:
                                           petParams.x = Math.max(0, Math.min(screenWidth - petParams.width, startWinX + Math.round(dx)));
                                           petParams.y = Math.max(dp(24), Math.min(screenHeight - petParams.height - dp(24), startWinY + Math.round(dy)));
                                           windowManager.updateViewLayout(petWebView, petParams);
+                                          float tilt = Math.max(-0.35f, Math.min(0.35f, stepX * 0.018f));
+                                          evalPetJs(String.format(Locale.US, "window.setPetDragTilt && window.setPetDragTilt(%.3f);", tilt));
                                           if (panelWebView != null && panelWebView.getVisibility() == View.VISIBLE) {
                                               repositionPanelBesidePet();
                                           }
@@ -1630,6 +1772,7 @@ jobs:
 
                                   case MotionEvent.ACTION_UP:
                                   case MotionEvent.ACTION_CANCEL:
+                                      evalPetJs("window.setPetDragTilt && window.setPetDragTilt(0);");
                                       if (!isDragging) {
                                           onPetClickedNatively();
                                       } else {
@@ -1893,23 +2036,24 @@ jobs:
 
                   public void notifyInstantEvent(String type, String defaultLine) {
                       if (isDndActive()) return;
-                      String safe = defaultLine.replace("'", "\\'");
+                      final String qType = JSONObject.quote(type != null ? type : "");
+                      final String qLine = JSONObject.quote(defaultLine != null ? defaultLine : "");
                       if (petWebView != null) {
                           petWebView.post(() -> {
                               isPeekMode = false;
                               applyPetGeometry();
                               evalPetJs("window.setPetPose && window.setPetPose('active', '" + dockEdge + "');");
                               showPanelWindow("greet", false);
-                              evalPanelJs("window.onNativeInstantEvent && window.onNativeInstantEvent('" + type + "', '" + safe + "');");
+                              evalPanelJs("window.onNativeInstantEvent && window.onNativeInstantEvent(" + qType + ", " + qLine + ");");
                           });
                       }
                   }
 
                   public void notifySongChanged(String songInfo) {
                       if (isDndActive()) return;
-                      String safe = songInfo.replace("'", "\\'");
+                      final String qSong = JSONObject.quote(songInfo != null ? songInfo : "");
                       evalPetJs("window.setPetMood && window.setPetMood('dancing');");
-                      evalPanelJs("window.onNativeSongChanged && window.onNativeSongChanged('" + safe + "');");
+                      evalPanelJs("window.onNativeSongChanged && window.onNativeSongChanged(" + qSong + ");");
                   }
 
                   public void dispatchSystemAudioBeat(double rms, boolean isBeat) {
@@ -1917,23 +2061,23 @@ jobs:
                   }
 
                   public void dispatchSystemAudioWav(String b64Wav) {
-                      evalPanelJs("window.onSystemAudioWav && window.onSystemAudioWav('" + b64Wav + "');");
+                      evalPanelJs("window.onSystemAudioWav && window.onSystemAudioWav(" + JSONObject.quote(b64Wav != null ? b64Wav : "") + ");");
                   }
 
                   public void deliverScreenShotBase64(final String b64) {
                       if (panelWebView == null) return;
                       panelWebView.post(() -> {
                           panelWebView.setVisibility(View.VISIBLE);
-                          evalPanelJs("window.onScreenShotCaptured && window.onScreenShotCaptured('" + b64 + "');");
+                          evalPanelJs("window.onScreenShotCaptured && window.onScreenShotCaptured(" + JSONObject.quote(b64 != null ? b64 : "") + ");");
                       });
                   }
 
                   public void deliverScreenShotError(final String msg) {
                       if (panelWebView == null) return;
-                      String safe = msg.replace("'", "\\'");
+                      final String qMsg = JSONObject.quote(msg != null ? msg : "未知错误");
                       panelWebView.post(() -> {
                           panelWebView.setVisibility(View.VISIBLE);
-                          evalPanelJs("window.onScreenShotError && window.onScreenShotError('" + safe + "');");
+                          evalPanelJs("window.onScreenShotError && window.onScreenShotError(" + qMsg + ");");
                       });
                   }
 
@@ -1982,6 +2126,13 @@ jobs:
                       public boolean hasCustomSprite(String kind) {
                           String fn = "talk".equals(kind) ? "custom_talk.dat" : "custom_idle.dat";
                           return new File(getFilesDir(), fn).exists();
+                      }
+
+                      @JavascriptInterface
+                      public String getCustomSpriteMime(String kind) {
+                          String fn = "talk".equals(kind) ? "custom_talk.dat" : "custom_idle.dat";
+                          SharedPreferences sp = getSharedPreferences("whale_native_prefs", MODE_PRIVATE);
+                          return sp.getString("mime_" + fn, "image/png");
                       }
 
                       @JavascriptInterface
@@ -2076,8 +2227,8 @@ jobs:
                                   @Override public void onResults(Bundle results) {
                                       ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                                       if (matches != null && !matches.isEmpty()) {
-                                          String text = matches.get(0).replace("'", "\\'");
-                                          evalPanelJs("window.onVoiceResult && window.onVoiceResult('" + text + "');");
+                                          String qText = JSONObject.quote(matches.get(0));
+                                          evalPanelJs("window.onVoiceResult && window.onVoiceResult(" + qText + ");");
                                       }
                                   }
                                   @Override public void onPartialResults(Bundle partialResults) {}
@@ -2203,14 +2354,14 @@ jobs:
 
                       controlWebView.addJavascriptInterface(new MainControlBridge(), "MainBridge");
                       requestBasePermissions();
-                      DeviceContextHelper.ensureNotificationListenerBound(this);
+                      DeviceContextHelper.ensureNotificationListenerBound(this, true);
                       controlWebView.loadUrl("https://appassets.androidplatform.net/assets/www/control-panel.html");
                   }
 
                   @Override
                   protected void onResume() {
                       super.onResume();
-                      DeviceContextHelper.ensureNotificationListenerBound(this);
+                      DeviceContextHelper.ensureNotificationListenerBound(this, true);
                       if (controlWebView != null) {
                           controlWebView.evaluateJavascript("window.refreshDashboard && window.refreshDashboard();", null);
                       }
@@ -2409,6 +2560,23 @@ jobs:
                       }
 
                       @JavascriptInterface
+                      public void forceReconnectNotificationListener() {
+                          runOnUiThread(() -> {
+                              if (!DeviceContextHelper.isNotificationListenerEnabled(MainActivity.this)) {
+                                  Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                                  startActivity(intent);
+                                  return;
+                              }
+                              Toast.makeText(MainActivity.this, "🔄 正在强制重连通知监听服务...", Toast.LENGTH_SHORT).show();
+                              DeviceContextHelper.toggleNotificationListenerComponent(MainActivity.this);
+                              if (controlWebView != null) {
+                                  controlWebView.postDelayed(() ->
+                                          controlWebView.evaluateJavascript("window.refreshDashboard && window.refreshDashboard();", null), 1500);
+                              }
+                          });
+                      }
+
+                      @JavascriptInterface
                       public void requestShizukuPermission() {
                           runOnUiThread(() -> {
                               if (!ShizukuHelper.isAvailable()) {
@@ -2530,14 +2698,21 @@ jobs:
                   body.pose-peek.edge-left #sprite-wrap { transform: translateX(-32%) rotate(24deg); }
                   body.pose-peek.edge-bottom #sprite-wrap { transform: translateY(34%); }
                   body.pose-active #sprite-wrap { transform: translate(0, 0) rotate(0deg); }
-                  canvas, #custom-gif-img { width: 100%; height: 100%; display: block; object-fit: contain; }
-                  #custom-gif-img { display: none; }
+                  #custom-gif-img {
+                    position: absolute; inset: 5%; width: 90%; height: 90%;
+                    object-fit: contain; display: none; pointer-events: none;
+                    transform-origin: center center;
+                  }
+                  #pet-canvas {
+                    position: absolute; inset: 0; width: 100%; height: 100%;
+                    display: block; pointer-events: none;
+                  }
                 </style>
               </head>
               <body class="pose-peek edge-right">
                 <div id="sprite-wrap">
-                  <canvas id="pet-canvas" width="256" height="256"></canvas>
                   <img id="custom-gif-img" alt="pet" />
+                  <canvas id="pet-canvas" width="256" height="256"></canvas>
                 </div>
                 <script>
                   const COLOR_SCHEMES = {
@@ -2558,10 +2733,64 @@ jobs:
 
                   let customIdleImg = new Image();
                   let hasCustomIdle = false;
+                  let idleUrl = '';
+                  let idleIsAnimated = false;
+
                   let customTalkImg = new Image();
                   let hasCustomTalk = false;
+                  let talkUrl = '';
+                  let talkIsAnimated = false;
 
-                  let state = { tick: 0, bounce: 0, mouth: 0, mood: 'calm' };
+                  let currentGifSrc = '';
+                  const gifEl = document.getElementById('custom-gif-img');
+                  const canvas = document.getElementById('pet-canvas');
+                  const ctx = canvas.getContext('2d');
+
+                  // 弹簧物理 + 状态机 + 粒子系统
+                  let state = {
+                    tick: 0,
+                    mouth: 0,
+                    mood: 'calm',
+                    lastInteractMs: Date.now(),
+                    tapStreak: 0,
+                    lastTapMs: 0,
+                    isCharging: false,
+                    batteryPct: 100,
+                    dragTilt: 0,
+                    // 阻尼弹簧参数
+                    yPos: 0, yVel: 0,
+                    sx: 1, sxVel: 0,
+                    sy: 1, syVel: 0,
+                    rot: 0, rotVel: 0
+                  };
+
+                  const particles = [];
+
+                  function spawnParticle(char, x, y, vx, vy, size) {
+                    if (particles.length > 14) particles.shift();
+                    particles.push({
+                      char,
+                      x: x ?? (128 + (Math.random() - 0.5) * 90),
+                      y: y ?? (78 + (Math.random() - 0.5) * 28),
+                      vx: vx ?? (Math.random() - 0.5) * 0.9,
+                      vy: vy ?? (-0.9 - Math.random() * 0.9),
+                      size: size ?? (26 + Math.random() * 10),
+                      life: 1.0,
+                      decay: 0.018 + Math.random() * 0.01
+                    });
+                  }
+
+                  function triggerJellyImpulse(strength) {
+                    const s = strength || 1.0;
+                    state.yVel -= 9.5 * s;
+                    state.sxVel += 0.16 * s;
+                    state.syVel -= 0.14 * s;
+                  }
+
+                  function isAnimatedMime(mime) {
+                    const m = (mime || '').toLowerCase();
+                    return m.includes('gif') || m.includes('webp');
+                  }
 
                   window.reloadSpriteConfig = function() {
                     try {
@@ -2574,92 +2803,197 @@ jobs:
                       const talkExists = window.OverlayBridge.hasCustomSprite('talk');
                       const ts = Date.now();
                       if (idleExists) {
+                        idleUrl = 'https://appassets.androidplatform.net/custom_sprites/custom_idle.dat?t=' + ts;
+                        idleIsAnimated = window.OverlayBridge.getCustomSpriteMime
+                          ? isAnimatedMime(window.OverlayBridge.getCustomSpriteMime('idle')) : false;
                         customIdleImg = new Image();
                         customIdleImg.onload = () => { hasCustomIdle = true; };
-                        customIdleImg.src = 'https://appassets.androidplatform.net/custom_sprites/custom_idle.dat?t=' + ts;
+                        customIdleImg.src = idleUrl;
                       } else {
-                        hasCustomIdle = false;
+                        hasCustomIdle = false; idleUrl = ''; idleIsAnimated = false;
                       }
                       if (talkExists) {
+                        talkUrl = 'https://appassets.androidplatform.net/custom_sprites/custom_talk.dat?t=' + ts;
+                        talkIsAnimated = window.OverlayBridge.getCustomSpriteMime
+                          ? isAnimatedMime(window.OverlayBridge.getCustomSpriteMime('talk')) : false;
                         customTalkImg = new Image();
                         customTalkImg.onload = () => { hasCustomTalk = true; };
-                        customTalkImg.src = 'https://appassets.androidplatform.net/custom_sprites/custom_talk.dat?t=' + ts;
+                        customTalkImg.src = talkUrl;
                       } else {
-                        hasCustomTalk = false;
+                        hasCustomTalk = false; talkUrl = ''; talkIsAnimated = false;
                       }
                     }
                   };
 
                   window.setPetPose = function(pose, edge) {
                     document.body.className = 'pose-' + (pose || 'peek') + ' edge-' + (edge || 'right');
-                    state.bounce = 0.85;
+                    state.lastInteractMs = Date.now();
+                    if (state.mood === 'sleepy') state.mood = 'calm';
+                    triggerJellyImpulse(0.95);
                   };
 
                   window.triggerPetBounce = function() {
-                    state.bounce = 0.85;
+                    const now = Date.now();
+                    state.lastInteractMs = now;
                     state.mood = 'happy';
+                    if (now - state.lastTapMs < 1100) {
+                      state.tapStreak++;
+                    } else {
+                      state.tapStreak = 1;
+                    }
+                    state.lastTapMs = now;
+                    triggerJellyImpulse(state.tapStreak >= 3 ? 1.3 : 1.0);
+                    if (state.tapStreak >= 2) {
+                      spawnParticle(state.tapStreak >= 4 ? '💖' : '✨', 128 + (Math.random() - 0.5) * 70, 74);
+                      if (state.tapStreak >= 4) state.rotVel += (Math.random() > 0.5 ? 0.24 : -0.24);
+                    }
                   };
 
                   window.setPetMood = function(mood, mouthVal) {
+                    state.lastInteractMs = Date.now();
                     if (mood) state.mood = mood;
-                    if (typeof mouthVal === 'number') state.mouth = mouthVal;
+                    if (typeof mouthVal === 'number') {
+                      if (mouthVal > 0.5 && state.mouth <= 0.2) triggerJellyImpulse(0.35);
+                      state.mouth = mouthVal;
+                    }
+                  };
+
+                  window.setPetEnvState = function(isCharging, pct) {
+                    state.isCharging = Boolean(isCharging);
+                    if (typeof pct === 'number' && pct >= 0) state.batteryPct = pct;
+                  };
+
+                  window.setPetDragTilt = function(tilt) {
+                    state.dragTilt = Number(tilt) || 0;
+                    if (Math.abs(state.dragTilt) > 0.01) state.lastInteractMs = Date.now();
                   };
 
                   window.onSystemAudioBeat = function(rms, isBeat) {
                     if (rms > 0.04) {
                       state.mood = 'dancing';
-                      if (isBeat) state.bounce = Math.min(0.85, rms * 1.1);
+                      state.lastInteractMs = Date.now();
+                      if (isBeat) {
+                        triggerJellyImpulse(Math.min(1.1, rms * 1.15));
+                        if (Math.random() < 0.35) spawnParticle('🎵', 175, 68, 0.3, -1.2, 28);
+                      }
                     } else if (state.mood === 'dancing') {
                       state.mood = 'calm';
                     }
                   };
 
-                  const canvas = document.getElementById('pet-canvas');
-                  const ctx = canvas.getContext('2d');
+                  function stepSpring(val, vel, target, stiffness, damping) {
+                    const force = (target - val) * stiffness;
+                    vel = (vel + force) * damping;
+                    return [val + vel, vel];
+                  }
 
                   function draw() {
-                    state.tick += 0.07;
-                    ctx.clearRect(0, 0, 256, 256);
-                    ctx.save();
-                    const dy = Math.sin(state.tick) * 4 - state.bounce * 20;
-                    const rot = state.mood === 'dancing'
-                      ? Math.sin(state.tick * 3.5) * 0.14
-                      : Math.sin(state.tick * 0.8) * 0.04;
-                    ctx.translate(128, 132 + dy);
-                    ctx.rotate(rot);
-                    ctx.scale(1 + state.bounce * 0.12, 1 - state.bounce * 0.10);
+                    const isSleepy = state.mood === 'calm' && (Date.now() - state.lastInteractMs > 90000);
+                    const isLowBat = !state.isCharging && state.batteryPct <= 20;
+                    state.tick += isSleepy ? 0.038 : 0.07;
 
-                    let activeImg = null;
-                    if (state.mouth > 0.1 && hasCustomTalk && customTalkImg.complete && customTalkImg.naturalWidth > 0) {
-                      activeImg = customTalkImg;
-                    } else if (hasCustomIdle && customIdleImg.complete && customIdleImg.naturalWidth > 0) {
-                      activeImg = customIdleImg;
-                    } else if (hasOfficial && officialImg.complete && officialImg.naturalWidth > 0) {
-                      activeImg = officialImg;
+                    // 弹簧物理更新
+                    [state.yPos, state.yVel] = stepSpring(state.yPos, state.yVel, 0, 0.14, 0.78);
+                    const targetSx = isSleepy ? 1.05 + Math.sin(state.tick) * 0.03 : 1.0 + Math.sin(state.tick) * 0.015;
+                    const targetSy = isSleepy ? 0.94 - Math.sin(state.tick) * 0.03 : 1.0 - Math.sin(state.tick) * 0.015;
+                    [state.sx, state.sxVel] = stepSpring(state.sx, state.sxVel, targetSx, 0.16, 0.76);
+                    [state.sy, state.syVel] = stepSpring(state.sy, state.syVel, targetSy, 0.16, 0.76);
+
+                    let targetRot = state.dragTilt;
+                    if (Math.abs(state.dragTilt) < 0.01) {
+                      if (state.mood === 'dancing') targetRot = Math.sin(state.tick * 3.5) * 0.15;
+                      else if (isLowBat) targetRot = Math.sin(state.tick * 12) * 0.05;
+                      else if (isSleepy) targetRot = Math.sin(state.tick * 0.6) * 0.03;
+                      else targetRot = Math.sin(state.tick * 0.85) * 0.045;
+                    }
+                    [state.rot, state.rotVel] = stepSpring(state.rot, state.rotVel, targetRot, 0.18, 0.78);
+
+                    const breathY = isSleepy ? Math.sin(state.tick) * 2.5 : Math.sin(state.tick) * 4.5;
+                    const totalDy = breathY + state.yPos;
+
+                    // 决定是否走动态 GIF/WebP 原生 img 层
+                    const useTalk = state.mouth > 0.1 && hasCustomTalk;
+                    const useAnimatedDom = (useTalk && talkIsAnimated) || (!useTalk && hasCustomIdle && idleIsAnimated);
+
+                    ctx.clearRect(0, 0, 256, 256);
+
+                    if (useAnimatedDom) {
+                      const wantSrc = useTalk ? talkUrl : idleUrl;
+                      if (currentGifSrc !== wantSrc) {
+                        currentGifSrc = wantSrc;
+                        gifEl.src = wantSrc;
+                      }
+                      gifEl.style.display = 'block';
+                      gifEl.style.transform = `translateY(${(totalDy * 0.35).toFixed(1)}%) rotate(${state.rot.toFixed(3)}rad) scale(${state.sx.toFixed(3)}, ${state.sy.toFixed(3)})`;
+                    } else {
+                      gifEl.style.display = 'none';
+                      ctx.save();
+                      ctx.translate(128, 132 + totalDy);
+                      ctx.rotate(state.rot);
+                      ctx.scale(state.sx, state.sy);
+
+                      let activeImg = null;
+                      if (useTalk && customTalkImg.complete && customTalkImg.naturalWidth > 0) {
+                        activeImg = customTalkImg;
+                      } else if (hasCustomIdle && customIdleImg.complete && customIdleImg.naturalWidth > 0) {
+                        activeImg = customIdleImg;
+                      } else if (hasOfficial && officialImg.complete && officialImg.naturalWidth > 0) {
+                        activeImg = officialImg;
+                      }
+
+                      if (activeImg) {
+                        ctx.drawImage(activeImg, -116, -116, 232, 232);
+                        if (!hasCustomIdle && state.mouth > 0.08) {
+                          ctx.fillStyle = 'rgba(244, 63, 94, 0.85)';
+                          ctx.beginPath();
+                          ctx.ellipse(0, 22, 8, 3 + state.mouth * 9, 0, 0, Math.PI * 2);
+                          ctx.fill();
+                        }
+                      } else {
+                        ctx.fillStyle = '#3b82f6';
+                        ctx.beginPath(); ctx.ellipse(0, 0, 96, 82, 0, 0, Math.PI * 2); ctx.fill();
+                        ctx.fillStyle = '#f8fafc';
+                        ctx.beginPath(); ctx.ellipse(-4, 22, 78, 52, 0, 0, Math.PI); ctx.fill();
+                      }
+                      ctx.restore();
                     }
 
-                    if (activeImg) {
-                      ctx.drawImage(activeImg, -118, -118, 236, 236);
-                      if (!hasCustomIdle && state.mouth > 0.08) {
-                        ctx.fillStyle = 'rgba(244, 63, 94, 0.85)';
-                        ctx.beginPath();
-                        ctx.ellipse(0, 22, 8, 3 + state.mouth * 9, 0, 0, Math.PI * 2);
-                        ctx.fill();
+                    // 定时生成环境/睡眠小粒子
+                    if (isSleepy && Math.random() < 0.02) {
+                      spawnParticle('💤', 178, 66, 0.35, -0.75, 26);
+                    } else if (state.isCharging && Math.random() < 0.015) {
+                      spawnParticle('⚡', 180, 62, 0.2, -0.9, 24);
+                    } else if (isLowBat && Math.random() < 0.015) {
+                      spawnParticle('💧', 184, 72, 0.15, 0.7, 22);
+                    }
+
+                    // 情绪常驻气泡角标
+                    ctx.save();
+                    ctx.font = '34px sans-serif';
+                    if (state.mood === 'thinking') {
+                      ctx.fillText('💭', 180, 52 + Math.sin(state.tick * 4) * 5);
+                    } else if (state.mood === 'dancing') {
+                      ctx.fillText('🎵', 180, 52 + Math.cos(state.tick * 4) * 5);
+                    } else if (state.mood === 'listening') {
+                      ctx.fillText('🎤', 180, 52 + Math.sin(state.tick * 5) * 4);
+                    }
+
+                    // 绘制漂浮粒子
+                    for (let i = particles.length - 1; i >= 0; i--) {
+                      const p = particles[i];
+                      p.x += p.vx;
+                      p.y += p.vy;
+                      p.life -= p.decay;
+                      if (p.life <= 0) {
+                        particles.splice(i, 1);
+                        continue;
                       }
-                    } else {
-                      ctx.fillStyle = '#3b82f6';
-                      ctx.beginPath(); ctx.ellipse(0, 0, 96, 82, 0, 0, Math.PI * 2); ctx.fill();
-                      ctx.fillStyle = '#f8fafc';
-                      ctx.beginPath(); ctx.ellipse(-4, 22, 78, 52, 0, 0, Math.PI); ctx.fill();
+                      ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+                      ctx.font = `${Math.round(p.size)}px sans-serif`;
+                      ctx.fillText(p.char, p.x, p.y);
                     }
                     ctx.restore();
 
-                    if (state.mood === 'thinking') {
-                      ctx.font = '34px sans-serif'; ctx.fillText('💭', 180, 50 + Math.sin(state.tick * 4) * 5);
-                    } else if (state.mood === 'dancing') {
-                      ctx.font = '34px sans-serif'; ctx.fillText('🎵', 180, 50 + Math.cos(state.tick * 4) * 5);
-                    }
-                    state.bounce *= 0.82;
                     state.mouth *= 0.84;
                     requestAnimationFrame(draw);
                   }
@@ -3558,7 +3892,7 @@ jobs:
               <head>
                 <meta charset="UTF-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-                <title>大肥鱼全局 AI 助理 v9 · 控制台</title>
+                <title>大肥鱼全局 AI 助理 v10 · 控制台</title>
                 <style>
                   :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --text: #f8fafc; --mute: #94a3b8; }
                   * { box-sizing: border-box; }
@@ -3632,7 +3966,7 @@ jobs:
                 <div class="header">
                   <img id="top-avatar-img" src="whale-official-icon.png" onerror="this.style.display='none'" />
                   <div>
-                    <h2 style="margin:0; font-size:17px;">🐟 大肥鱼全局 AI 助理 v9</h2>
+                    <h2 style="margin:0; font-size:17px;">🐟 大肥鱼全局 AI 助理 v10</h2>
                     <p style="margin:3px 0 0; font-size:11.5px; color:var(--mute);">Shizuku + Common Intents · 看屏 · 白名单识曲 · 长期记忆 · 原生文件导入导出</p>
                   </div>
                 </div>
@@ -3645,7 +3979,7 @@ jobs:
                   </h3>
                   <button class="btn" id="btn-toggle-overlay" onclick="MainBridge.toggleFloatingOverlay()">开启全局悬浮桌宠</button>
                   <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:4px;">
-                    <button class="btn secondary" id="btn-notif-perm" onclick="MainBridge.openNotificationAccessSettings()">🔔 通知监听权限</button>
+                    <button class="btn secondary" id="btn-notif-perm" onclick="onNotifButtonClicked()">🔔 通知监听权限</button>
                     <button class="btn shizuku" id="btn-shizuku" onclick="MainBridge.requestShizukuPermission()">⚡ 授权 Shizuku</button>
                   </div>
                   <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:4px;">
@@ -4040,15 +4374,32 @@ jobs:
                     currentEntries.forEach((entry, idx) => {
                       const div = document.createElement('div');
                       div.className = 'st-entry';
-                      div.innerHTML = `
-                        <div class="st-entry-head">
-                          <span>${entry.name}</span>
-                          <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#38bdf8;">
-                            <input type="checkbox" ${entry.enabled ? 'checked' : ''} onchange="toggleEntry(${idx}, this.checked)" /> 启用
-                          </label>
-                        </div>
-                        <textarea rows="2" style="width:100%;padding:7px;border-radius:8px;background:#0f172a;color:#f8fafc;border:1px solid rgba(255,255,255,0.14);font-size:12px;" oninput="updateEntryContent(${idx}, this.value)">${entry.content}</textarea>
-                      `;
+
+                      const head = document.createElement('div');
+                      head.className = 'st-entry-head';
+                      const nameSpan = document.createElement('span');
+                      nameSpan.textContent = entry.name || ('条目 ' + (idx + 1));
+
+                      const lbl = document.createElement('label');
+                      lbl.style.cssText = 'display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#38bdf8;';
+                      const chk = document.createElement('input');
+                      chk.type = 'checkbox';
+                      chk.checked = Boolean(entry.enabled);
+                      chk.onchange = () => toggleEntry(idx, chk.checked);
+                      lbl.appendChild(chk);
+                      lbl.appendChild(document.createTextNode(' 启用'));
+
+                      head.appendChild(nameSpan);
+                      head.appendChild(lbl);
+
+                      const ta = document.createElement('textarea');
+                      ta.rows = 2;
+                      ta.style.cssText = 'width:100%;padding:7px;border-radius:8px;background:#0f172a;color:#f8fafc;border:1px solid rgba(255,255,255,0.14);font-size:12px;';
+                      ta.value = entry.content || '';
+                      ta.oninput = () => updateEntryContent(idx, ta.value);
+
+                      div.appendChild(head);
+                      div.appendChild(ta);
                       box.appendChild(div);
                     });
                   }
@@ -4205,6 +4556,16 @@ jobs:
                     if (window.MainBridge) window.MainBridge.toggleSystemAudioCapture(false);
                   }
 
+                  function onNotifButtonClicked() {
+                    if (!window.MainBridge) return;
+                    const ns = window._lastNotifState || {};
+                    if (ns.granted && !ns.connected && window.MainBridge.forceReconnectNotificationListener) {
+                      window.MainBridge.forceReconnectNotificationListener();
+                    } else {
+                      window.MainBridge.openNotificationAccessSettings();
+                    }
+                  }
+
                   window.refreshDashboard = function() {
                     if (!window.MainBridge) return;
                     const running = window.MainBridge.isOverlayRunning();
@@ -4228,13 +4589,14 @@ jobs:
                       document.getElementById('st-battery').textContent = `${st.batteryPct ?? '--'}% (${st.isCharging ? '⚡充电中' : '未充电'} · ${st.batteryTempC ?? '--'}°C)`;
                       document.getElementById('st-alarm').textContent = st.nextAlarm || '未设置';
 
+                      window._lastNotifState = { granted: Boolean(st.notificationGranted), connected: Boolean(st.notificationAccess) };
                       const notifBtn = document.getElementById('btn-notif-perm');
                       if (st.notificationGranted && st.notificationAccess) {
                         document.getElementById('st-notif').textContent = '✅ 已授权并运行';
                         notifBtn.textContent = '✅ 通知监听已就绪';
                       } else if (st.notificationGranted) {
-                        document.getElementById('st-notif').textContent = '🔄 已授权，自动重连中...';
-                        notifBtn.textContent = '🔄 通知自动重连中';
+                        document.getElementById('st-notif').textContent = '🔄 已授权但未连接（点左侧重连）';
+                        notifBtn.textContent = '🔄 点击强制重连通知';
                       } else {
                         document.getElementById('st-notif').textContent = '⚠️ 未授权';
                         notifBtn.textContent = '🔔 授权通知/识曲';
@@ -4285,6 +4647,6 @@ jobs:
       - name: 8. 上传编译好的安卓 APK 安装包
         uses: actions/upload-artifact@v4
         with:
-          name: DeepSeek-Whale-Android-APK-v9-fixed
+          name: DeepSeek-Whale-Android-APK-v10
           path: /tmp/whale-android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
